@@ -33,9 +33,20 @@ export interface RunEvalResult {
   letter_grade?: string | null;
   report_path?: string;
   error?: string;
+  skipped?: boolean;
+  reason?: string;
 }
 
-export async function runEval(jobId: string): Promise<RunEvalResult> {
+// Skip a fresh re-eval if a completed one exists within this many ms.
+// Prevents double-burning Sonnet tokens on intake double-submits and on the
+// future sweep-evals cron retries. A manual Re-run from the UI passes
+// { force: true } and bypasses this window.
+const RECENT_COMPLETION_WINDOW_MS = 6 * 60 * 60 * 1000;
+
+export async function runEval(
+  jobId: string,
+  opts: { force?: boolean } = {},
+): Promise<RunEvalResult> {
   const apiKey = process.env.ANTHROPIC_API_KEY;
   if (!apiKey) {
     return { ok: false, error: 'ANTHROPIC_API_KEY not set in .env.local' };
@@ -43,11 +54,54 @@ export async function runEval(jobId: string): Promise<RunEvalResult> {
 
   const sb = supabaseServer();
 
+  // Idempotency guard: if an in-flight evaluation exists, never start a
+  // second one (race protection). A completed evaluation within the
+  // recent window is also skipped UNLESS the caller asked to force.
+  const recentCutoff = new Date(Date.now() - RECENT_COMPLETION_WINDOW_MS).toISOString();
+  const { data: existing } = await sb
+    .from('evaluations')
+    .select('id, status, evaluated_at')
+    .eq('job_id', jobId)
+    .order('evaluated_at', { ascending: false })
+    .limit(1);
+  const last = existing?.[0];
+  if (last) {
+    if (last.status === 'pending') {
+      return { ok: true, skipped: true, reason: 'evaluation in flight', evaluation_id: last.id };
+    }
+    if (!opts.force && last.status === 'completed' && last.evaluated_at >= recentCutoff) {
+      return { ok: true, skipped: true, reason: 'recent completed evaluation exists', evaluation_id: last.id };
+    }
+  }
+
   // Fetch job
   const { data: job, error: jobErr } = await sb.from('jobs').select('*').eq('id', jobId).single();
   if (jobErr || !job) {
     return { ok: false, error: `job ${jobId} not found` };
   }
+
+  // Reserve a pending row immediately. This makes concurrent calls visible
+  // in the dashboard as `stage='scoring'` and lets a future sweep cron
+  // recover orphans if waitUntil is killed mid-flight.
+  const { data: pendingRow, error: pendingErr } = await sb
+    .from('evaluations')
+    .insert({ job_id: jobId, status: 'pending' })
+    .select('id')
+    .single();
+  if (pendingErr || !pendingRow) {
+    return { ok: false, error: `reserve pending evaluation: ${pendingErr?.message}` };
+  }
+  const evaluationId = pendingRow.id;
+
+  // From here on, ANY return path must update the pending row to a terminal
+  // state ('completed' or 'failed'). Use the helper.
+  const fail = async (msg: string): Promise<RunEvalResult> => {
+    await sb
+      .from('evaluations')
+      .update({ status: 'failed', error_message: msg })
+      .eq('id', evaluationId);
+    return { ok: false, error: msg, evaluation_id: evaluationId };
+  };
 
   // Get JD text — prefer raw_jd, else fetch source_url
   let jdText = job.raw_jd as string | null;
@@ -55,10 +109,10 @@ export async function runEval(jobId: string): Promise<RunEvalResult> {
     try {
       jdText = await fetchJobDescription(job.source_url);
     } catch (e) {
-      return { ok: false, error: `failed to fetch ${job.source_url}: ${(e as Error).message}` };
+      return fail(`failed to fetch ${job.source_url}: ${(e as Error).message}`);
     }
   }
-  if (!jdText) return { ok: false, error: 'no raw_jd and no fetchable source_url' };
+  if (!jdText) return fail('no raw_jd and no fetchable source_url');
 
   // Get profile
   const { data: profile, error: profileErr } = await sb
@@ -66,7 +120,7 @@ export async function runEval(jobId: string): Promise<RunEvalResult> {
     .select('cv_md, goals_md')
     .limit(1)
     .maybeSingle();
-  if (profileErr || !profile) return { ok: false, error: 'no profile row found' };
+  if (profileErr || !profile) return fail('no profile row found');
 
   // Build messages with prompt caching on the (large, stable) system prompt
   const client = new Anthropic({ apiKey });
@@ -104,7 +158,7 @@ export async function runEval(jobId: string): Promise<RunEvalResult> {
       .map((b) => b.text)
       .join('\n');
   } catch (e) {
-    return { ok: false, error: `Anthropic API: ${(e as Error).message}` };
+    return fail(`Anthropic API: ${(e as Error).message}`);
   }
 
   // Parse the bijan-evaluation JSON block
@@ -124,29 +178,29 @@ export async function runEval(jobId: string): Promise<RunEvalResult> {
   const { error: upErr } = await sb.storage
     .from('reports')
     .upload(reportPath, report, { contentType: 'text/markdown', upsert: true });
-  if (upErr) return { ok: false, error: `upload report: ${upErr.message}` };
+  if (upErr) return fail(`upload report: ${upErr.message}`);
 
-  // Insert evaluations row
+  // Promote pending row to completed with parsed fields
   const confidence = typeof parsed.confidence === 'number' ? Math.round(parsed.confidence) : null;
   const letter = typeof parsed.letter_grade === 'string' ? parsed.letter_grade : null;
-  const evalRow = {
-    job_id: jobId,
-    confidence_score: confidence,
-    letter_grade: letter,
-    block_a: parsed.block_a ?? null,
-    block_b: parsed.block_b ?? null,
-    block_c: parsed.block_c ?? null,
-    block_d: parsed.block_d ?? null,
-    block_e: parsed.block_e ?? null,
-    block_f: parsed.block_f ?? null,
-    report_md_path: reportPath,
-  };
-  const { data: ev, error: evErr } = await sb
+  const { error: updErr } = await sb
     .from('evaluations')
-    .insert(evalRow)
-    .select('id')
-    .single();
-  if (evErr) return { ok: false, error: `insert evaluation: ${evErr.message}` };
+    .update({
+      status: 'completed',
+      error_message: null,
+      confidence_score: confidence,
+      letter_grade: letter,
+      block_a: parsed.block_a ?? null,
+      block_b: parsed.block_b ?? null,
+      block_c: parsed.block_c ?? null,
+      block_d: parsed.block_d ?? null,
+      block_e: parsed.block_e ?? null,
+      block_f: parsed.block_f ?? null,
+      report_md_path: reportPath,
+      evaluated_at: new Date().toISOString(),
+    })
+    .eq('id', evaluationId);
+  if (updErr) return fail(`finalize evaluation: ${updErr.message}`);
 
   // Ensure an applications row exists at status=evaluated (if not already)
   await sb
@@ -155,7 +209,7 @@ export async function runEval(jobId: string): Promise<RunEvalResult> {
 
   return {
     ok: true,
-    evaluation_id: ev.id,
+    evaluation_id: evaluationId,
     confidence,
     letter_grade: letter,
     report_path: reportPath,

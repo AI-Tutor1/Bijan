@@ -5,7 +5,8 @@
   "installCommand": "echo 'install handled by buildCommand'",
   "framework": "nextjs",
   "functions": {
-    "portal/app/api/jobs/[id]/evaluate/route.ts": { "maxDuration": 60 },
-    "portal/app/api/intake/screenshot/route.ts": { "maxDuration": 60 }
+    "portal/app/api/jobs/[id]/evaluate/route.ts": { "maxDuration": 300 },
+    "portal/app/api/intake/route.ts": { "maxDuration": 300 },
+    "portal/app/api/intake/screenshot/route.ts": { "maxDuration": 300 }
   }
 }

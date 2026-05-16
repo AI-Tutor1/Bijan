@@ -19,8 +19,22 @@ export default async function JobPage({ params }: { params: Promise<{ id: string
 
   // Normalize: PostgREST returns nested rows as object when FK is unique, array otherwise.
   const pickOne = (x: any) => (Array.isArray(x) ? (x[0] ?? null) : (x ?? null));
-  const evaluation = pickOne(job.evaluations);
   const application = pickOne(job.applications);
+
+  // A job can have multiple evaluation rows now (pending → completed, or
+  // failed retries). For the detail view, prefer the most recent COMPLETED
+  // row so a failed tail attempt doesn't hide the real report. Fall back to
+  // the absolute most recent of any status if no completed row exists.
+  const evals: any[] = Array.isArray(job.evaluations)
+    ? job.evaluations
+    : job.evaluations
+      ? [job.evaluations]
+      : [];
+  const byNewest = evals
+    .slice()
+    .sort((a, b) => (b.evaluated_at ?? '').localeCompare(a.evaluated_at ?? ''));
+  const evaluation = byNewest.find((e) => e.status === 'completed') ?? byNewest[0] ?? null;
+  const latestAttempt = byNewest[0] ?? null;
   const reportMd = evaluation ? await getReportMarkdown(evaluation.report_md_path) : null;
 
   return (
@@ -68,10 +82,20 @@ export default async function JobPage({ params }: { params: Promise<{ id: string
       <section className="mb-8 space-y-4">
         <TriageButtons jobId={job.id} current={application?.triage ?? null} />
         <div className="flex items-center gap-3">
-          <EvalButton jobId={job.id} hasEvaluation={!!evaluation} />
+          <EvalButton jobId={job.id} hasEvaluation={evaluation?.status === 'completed'} />
           {!evaluation && (
             <span className="text-xs text-zinc-500">
               No evaluation yet. Run one to get a score, blocks A-F, and a markdown report.
+            </span>
+          )}
+          {latestAttempt?.status === 'pending' && (
+            <span className="text-xs text-amber-300">
+              Evaluation in progress — refresh in ~30s.
+            </span>
+          )}
+          {latestAttempt?.status === 'failed' && (
+            <span className="text-xs text-rose-400">
+              Last evaluation failed: {latestAttempt.error_message || 'unknown error'}. Click Re-run.
             </span>
           )}
         </div>

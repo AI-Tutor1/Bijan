@@ -1,5 +1,11 @@
-import { NextResponse } from 'next/server';
+import { NextResponse, after } from 'next/server';
 import { supabaseServer } from '@/lib/supabase/server';
+import { runEval } from '@/lib/run-eval';
+
+// runEval pulls in node:fs and the Anthropic SDK — must run on Node.
+export const runtime = 'nodejs';
+// Eval runs after the response via `after()`; this caps the deferred work.
+export const maxDuration = 300;
 
 export async function POST(req: Request) {
   const body = await req.json().catch(() => null);
@@ -35,6 +41,17 @@ export async function POST(req: Request) {
   await sb
     .from('applications')
     .upsert({ job_id: data.id }, { onConflict: 'job_id', ignoreDuplicates: true });
+
+  // Fire evaluation after the response is sent. runEval is best-effort here
+  // (Vercel may kill the container) — its pending-row guard + future sweep
+  // cron are what make this recoverable.
+  after(async () => {
+    try {
+      await runEval(data.id);
+    } catch (e) {
+      console.error('[intake] background runEval failed', { jobId: data.id, error: (e as Error).message });
+    }
+  });
 
   return NextResponse.json({ ok: true, id: data.id });
 }

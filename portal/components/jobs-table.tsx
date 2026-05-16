@@ -1,7 +1,7 @@
 import Link from 'next/link';
 import type { JobRow } from '@/lib/supabase/types';
 import { Badge } from '@/components/ui/badge';
-import { cn, formatDate, scoreColor, statusColor, triageColor } from '@/lib/utils';
+import { cn, formatDate, scoreColor, stageColor, triageColor } from '@/lib/utils';
 
 export function JobsTable({ rows, emptyText = 'No jobs to show.' }: { rows: JobRow[]; emptyText?: string }) {
   if (!rows.length) {
@@ -45,7 +45,7 @@ export function JobsTable({ rows, emptyText = 'No jobs to show.' }: { rows: JobR
                 <Badge className={triageColor(j.triage)}>{j.triage ?? 'pending'}</Badge>
               </td>
               <td className="px-4 py-3">
-                <Badge className={statusColor(j.status)}>{j.status}</Badge>
+                <Badge className={stageColor(j.stage)}>{j.stage}</Badge>
               </td>
               <td className="px-4 py-3 text-zinc-500">{formatDate(j.scanned_at)}</td>
             </tr>

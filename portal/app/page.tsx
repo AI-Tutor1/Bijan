@@ -8,7 +8,7 @@ export default async function Dashboard() {
   const rows = await listJobs();
   const stats = {
     total: rows.length,
-    pending: rows.filter((r) => r.triage == null && r.status === 'evaluated').length,
+    pending: rows.filter((r) => r.stage === 'scored' && r.triage == null).length,
     approved: rows.filter((r) => r.triage === 'approve').length,
     applied: rows.filter((r) => r.status === 'applied').length,
   };

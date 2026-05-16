@@ -8,7 +8,7 @@ export async function POST(
   ctx: { params: Promise<{ id: string }> },
 ) {
   const { id } = await ctx.params;
-  const result = await runEval(id);
+  const result = await runEval(id, { force: true });
   if (!result.ok) {
     return NextResponse.json({ error: result.error }, { status: 500 });
   }

@@ -13,6 +13,18 @@ export type Status =
   | 'discarded'
   | 'skip';
 
+// UI-derived pipeline stage. Computed in queries.ts from
+// (triage, status, presence-of-evaluations-row). NOT stored in the DB —
+// the DB has a CHECK constraint on `applications.status` that we don't want
+// to extend, and the truth (has the job been scored?) lives in `evaluations`.
+export type Stage =
+  | 'queued'   // intaken but no evaluation row yet
+  | 'scoring'  // evaluation row exists with status='pending'
+  | 'scored'   // evaluation row exists with status='completed', no triage
+  | 'reviewed' // user clicked Approve / Manual
+  | 'applied'  // application sent
+  | 'closed';  // rejected / discarded
+
 export interface Job {
   id: string;
   source_type: SourceType;
@@ -24,6 +36,8 @@ export interface Job {
   scanned_at: string;
 }
 
+export type EvaluationStatus = 'pending' | 'completed' | 'failed';
+
 export interface Evaluation {
   id: string;
   job_id: string;
@@ -31,6 +45,8 @@ export interface Evaluation {
   letter_grade: string | null;
   report_md_path: string | null;
   evaluated_at: string;
+  status: EvaluationStatus;
+  error_message: string | null;
 }
 
 export interface Application {
@@ -79,4 +95,5 @@ export interface JobRow {
   letter_grade: string | null;
   triage: Triage;
   status: Status;
+  stage: Stage;
 }

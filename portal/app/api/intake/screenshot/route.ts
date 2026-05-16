@@ -1,9 +1,14 @@
-import { NextResponse } from 'next/server';
+import { NextResponse, after } from 'next/server';
 import Anthropic from '@anthropic-ai/sdk';
 import { supabaseServer } from '@/lib/supabase/server';
+import { runEval } from '@/lib/run-eval';
 import crypto from 'node:crypto';
 
-export const maxDuration = 90;
+export const runtime = 'nodejs';
+// Vision extract + storage upload + deferred evaluation all run inside
+// this function's lifetime. Keep generous so the after() callback can
+// finish runEval before the container is reclaimed.
+export const maxDuration = 300;
 
 // POST a multipart/form-data body with a single `file` field (image/png|jpg|webp).
 // Pipeline:
@@ -118,6 +123,19 @@ export async function POST(req: Request) {
   await sb
     .from('applications')
     .upsert({ job_id: job.id }, { onConflict: 'job_id', ignoreDuplicates: true });
+
+  // Fire evaluation after the response is sent. Best-effort; runEval's
+  // pending-row guard makes concurrent / failed runs recoverable.
+  after(async () => {
+    try {
+      await runEval(job.id);
+    } catch (e) {
+      console.error('[intake/screenshot] background runEval failed', {
+        jobId: job.id,
+        error: (e as Error).message,
+      });
+    }
+  });
 
   return NextResponse.json({
     ok: true,

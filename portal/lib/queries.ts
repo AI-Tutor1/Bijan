@@ -1,13 +1,37 @@
 import { supabaseServer } from './supabase/server';
-import type { JobRow, Triage, Status } from './supabase/types';
+import type { JobRow, Triage, Status, Stage, EvaluationStatus } from './supabase/types';
+
+// Derive the UI-level pipeline stage from raw DB state. The truth of
+// "has this job been scored?" lives in the evaluations row, NOT in
+// applications.status (which defaults to 'evaluated' for every new row).
+export function deriveStage(args: {
+  triage: Triage;
+  status: Status | null;
+  evalStatus: EvaluationStatus | null;
+}): Stage {
+  const { triage, status, evalStatus } = args;
+  if (triage === 'reject' || status === 'discarded' || status === 'rejected' || status === 'skip') {
+    return 'closed';
+  }
+  if (status === 'applied' || status === 'responded' || status === 'interview' || status === 'offer') {
+    return 'applied';
+  }
+  if (triage === 'approve' || triage === 'manual') return 'reviewed';
+  if (evalStatus === 'completed') return 'scored';
+  if (evalStatus === 'pending') return 'scoring';
+  // 'failed' or no evaluation row: still in queue from the user's POV.
+  return 'queued';
+}
 
 export async function listJobs(filter?: {
   triage?: Triage | 'pending';
   status?: Status;
+  stage?: Stage;
 }): Promise<JobRow[]> {
   const sb = supabaseServer();
 
   // Pull jobs + latest evaluation + application in one round-trip-ish.
+  // Order evaluations newest-first so [0] is the most recent attempt.
   const { data: jobs, error: jobsErr } = await sb
     .from('jobs')
     .select(
@@ -17,7 +41,7 @@ export async function listJobs(filter?: {
       title,
       source_url,
       scanned_at,
-      evaluations ( confidence_score, letter_grade ),
+      evaluations ( confidence_score, letter_grade, status, evaluated_at ),
       applications ( triage, status )
     `,
     )
@@ -26,21 +50,42 @@ export async function listJobs(filter?: {
   if (jobsErr) throw jobsErr;
 
   const rows: JobRow[] = (jobs ?? []).map((j: any) => {
-    // PostgREST returns nested rows as either an object (when FK is unique)
-    // or an array (when multiple matches possible). Normalize to object.
     const pickOne = (x: unknown) => (Array.isArray(x) ? (x[0] ?? null) : (x ?? null));
-    const ev = pickOne(j.evaluations);
     const app = pickOne(j.applications);
+
+    // Pick the most recent evaluation (regardless of status) so the UI
+    // reflects in-flight 'pending' rows correctly.
+    const evals: any[] = Array.isArray(j.evaluations)
+      ? j.evaluations
+      : j.evaluations
+        ? [j.evaluations]
+        : [];
+    const latestEval = evals
+      .slice()
+      .sort((a, b) => (b.evaluated_at ?? '').localeCompare(a.evaluated_at ?? ''))[0] ?? null;
+
+    // Score should only show for completed evaluations. A pending row has
+    // confidence_score=null anyway, but be explicit.
+    const isCompleted = latestEval?.status === 'completed';
+    const triage = (app?.triage ?? null) as Triage;
+    const status = (app?.status ?? 'evaluated') as Status;
+    const stage = deriveStage({
+      triage,
+      status,
+      evalStatus: (latestEval?.status ?? null) as EvaluationStatus | null,
+    });
+
     return {
       id: j.id,
       company: j.company,
       title: j.title,
       source_url: j.source_url,
       scanned_at: j.scanned_at,
-      confidence_score: ev?.confidence_score ?? null,
-      letter_grade: ev?.letter_grade ?? null,
-      triage: (app?.triage ?? null) as Triage,
-      status: (app?.status ?? 'evaluated') as Status,
+      confidence_score: isCompleted ? (latestEval?.confidence_score ?? null) : null,
+      letter_grade: isCompleted ? (latestEval?.letter_grade ?? null) : null,
+      triage,
+      status,
+      stage,
     };
   });
 
@@ -52,6 +97,9 @@ export async function listJobs(filter?: {
   }
   if (filter?.status) {
     filtered = filtered.filter((r) => r.status === filter.status);
+  }
+  if (filter?.stage) {
+    filtered = filtered.filter((r) => r.stage === filter.stage);
   }
   return filtered.sort((a, b) => (b.confidence_score ?? -1) - (a.confidence_score ?? -1));
 }
